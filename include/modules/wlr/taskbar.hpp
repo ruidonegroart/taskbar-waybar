@@ -138,6 +138,7 @@ class Task {
   void activate();
   void fullscreen(bool);
   void close();
+  void show_menu(GdkEventButton *event);
 };
 
 using TaskPtr = std::unique_ptr<Task>;
