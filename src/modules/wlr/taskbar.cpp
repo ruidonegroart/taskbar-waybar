@@ -811,16 +811,43 @@ for (auto *task : *group)
         activate();
     });
 
-    item_minimize->signal_activate().connect([this]()
+item_minimize->signal_activate().connect([this]()
+{
+    const auto *group = tbar_->group(app_id_);
+
+    if (group)
+    {
+        for (auto *task : *group)
+        {
+            task->set_minimize_hint();
+            task->minimize(true);
+        }
+    }
+    else
     {
         set_minimize_hint();
-        minimize(!minimized());
-    });
+        minimize(true);
+    }
+});
 
-    item_maximize->signal_activate().connect([this]()
+item_maximize->signal_activate().connect([this]()
+{
+    const auto *group = tbar_->group(app_id_);
+
+    if (group)
     {
-        maximize(!maximized());
-    });
+        for (auto *task : *group)
+        {
+            task->activate();
+            task->maximize(true);
+        }
+    }
+    else
+    {
+        activate();
+        maximize(true);
+    }
+});
 
 item_close->signal_activate().connect([this]()
 {
