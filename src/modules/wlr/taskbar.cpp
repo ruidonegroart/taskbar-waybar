@@ -787,13 +787,45 @@ if (group != nullptr && group->size() > 1)
 
 for (auto *task : *group)
 {
-
     auto item = Gtk::make_managed<Gtk::MenuItem>(task->title());
 
-    item->signal_activate().connect([task]()
+    auto submenu = Gtk::make_managed<Gtk::Menu>();
+
+    auto activar = Gtk::make_managed<Gtk::MenuItem>("Activar");
+    auto minimizar = Gtk::make_managed<Gtk::MenuItem>("Minimizar");
+    auto maximizar = Gtk::make_managed<Gtk::MenuItem>("Maximizar");
+    auto cerrar = Gtk::make_managed<Gtk::MenuItem>("Cerrar");
+
+    activar->signal_activate().connect([task]()
     {
         task->activate();
     });
+
+    minimizar->signal_activate().connect([task]()
+    {
+        task->set_minimize_hint();
+        task->minimize(!task->minimized());
+    });
+
+    maximizar->signal_activate().connect([task]()
+    {
+        task->activate();
+        task->maximize(true);
+    });
+
+    cerrar->signal_activate().connect([task]()
+    {
+        task->close();
+    });
+
+    submenu->append(*activar);
+    submenu->append(*minimizar);
+    submenu->append(*maximizar);
+    submenu->append(*cerrar);
+
+    submenu->show_all();
+
+    item->set_submenu(*submenu);
 
     menu->append(*item);
 }
