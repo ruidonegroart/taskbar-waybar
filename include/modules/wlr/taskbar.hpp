@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -67,6 +68,7 @@ class Task {
   Glib::RefPtr<Gio::DesktopAppInfo> app_info_;
   bool button_visible_ = false;
   bool ignored_ = false;
+  bool grouped_ = false;
 
   bool with_icon_ = false;
   bool with_name_ = false;
@@ -104,6 +106,8 @@ class Task {
   bool minimized() const { return state_ & MINIMIZED; }
   bool active() const { return state_ & ACTIVE; }
   bool fullscreen() const { return state_ & FULLSCREEN; }
+
+  bool visible() const { return button_visible_; }
 
  public:
   /* Callbacks for the wlr protocol */
@@ -154,6 +158,8 @@ class Taskbar : public waybar::AModule {
   Gtk::Box box_;
   std::vector<TaskPtr> tasks_;
 
+  std::unordered_map<std::string, std::vector<Task *>> groups_;
+
   std::vector<Glib::RefPtr<Gtk::IconTheme>> icon_themes_;
   std::unordered_set<std::string> ignore_list_;
   std::map<std::string, std::string> app_ids_replace_map_;
@@ -182,6 +188,14 @@ class Taskbar : public waybar::AModule {
   const std::vector<Glib::RefPtr<Gtk::IconTheme>> &icon_themes() const;
   const std::unordered_set<std::string> &ignore_list() const;
   const std::map<std::string, std::string> &app_ids_replace_map() const;
+
+  bool has_visible_app(const std::string &app_id,
+                     const Task *except = nullptr) const;
+
+  void add_to_group(Task *task);
+  void remove_from_group(Task *task);
+  const std::vector<Task *> *group(const std::string &app_id) const;
+
 };
 
 } /* namespace waybar::modules::wlr */

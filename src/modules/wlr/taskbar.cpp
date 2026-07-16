@@ -5,6 +5,9 @@
 #include <gio/gdesktopappinfo.h>
 #include <giomm/desktopappinfo.h>
 #include <gtkmm/icontheme.h>
+#include <gtkmm/menu.h>
+#include <gtkmm/menuitem.h>
+#include <gtkmm/separatormenuitem.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -426,6 +429,13 @@ void Task::handle_app_id(const char *app_id) {
     app_id_ = replaced_id;
   }
 
+if (grouped_) {
+    tbar_->remove_from_group(this);
+}
+
+tbar_->add_to_group(this);
+grouped_ = true;
+
   if (!with_icon_ && !with_name_) {
     return;
   }
@@ -467,15 +477,22 @@ void Task::handle_output_enter(struct wl_output *output) {
 
   spdlog::debug("{} entered output {}", repr(), (void *)output);
 
-  if (!button_visible_ && (tbar_->all_outputs() || tbar_->show_output(output))) {
-    /* The task entered the output of the current bar make the button visible */
-    button.signal_size_allocate().connect_notify(
-        sigc::mem_fun(this, &Task::on_button_size_allocated));
-    tbar_->add_button(button);
-    button.show();
-    button_visible_ = true;
-    spdlog::debug("{} now visible on {}", repr(), bar_.output->name);
-  }
+if (!button_visible_ && (tbar_->all_outputs() || tbar_->show_output(output))) {
+
+    if (!tbar_->has_visible_app(app_id_, this)) {
+        /* The task entered the output of the current bar make the button visible */
+        button.signal_size_allocate().connect_notify(
+            sigc::mem_fun(this, &Task::on_button_size_allocated));
+
+        tbar_->add_button(button);
+        button.show();
+        button_visible_ = true;
+
+        spdlog::debug("{} now visible on {}", repr(), bar_.output->name);
+    } else {
+    }
+}
+
 }
 
 void Task::handle_output_leave(struct wl_output *output) {
@@ -537,6 +554,10 @@ void Task::handle_done() {
 
 void Task::handle_closed() {
   spdlog::debug("{} closed", repr());
+
+
+  tbar_->remove_from_group(this);
+
   zwlr_foreign_toplevel_handle_v1_destroy(handle_);
   handle_ = nullptr;
   if (button_visible_) {
@@ -556,6 +577,8 @@ bool Task::handle_clicked(GdkEventButton *bt) {
   }
 
   std::string action;
+  
+
   if (config_["on-click"].isString() && bt->button == 1)
     action = config_["on-click"].asString();
   else if (config_["on-click-middle"].isString() && bt->button == 2)
@@ -563,29 +586,47 @@ bool Task::handle_clicked(GdkEventButton *bt) {
   else if (config_["on-click-right"].isString() && bt->button == 3)
     action = config_["on-click-right"].asString();
 
+
   if (action.empty())
     return true;
   else if (action == "activate")
     activate();
-  else if (action == "minimize") {
+  else if (action == "minimize")
+  {
     set_minimize_hint();
     minimize(!minimized());
-  } else if (action == "minimize-raise") {
+  }
+  else if (action == "minimize-raise")
+  {
     set_minimize_hint();
+
     if (minimized())
       minimize(false);
     else if (active())
       minimize(true);
     else
       activate();
-  } else if (action == "maximize")
+  }
+  else if (action == "maximize")
+  {
     maximize(!maximized());
+  }
   else if (action == "fullscreen")
+  {
     fullscreen(!fullscreen());
+  }
   else if (action == "close")
+  {
     close();
+  }
+  else if (action == "window-menu")
+  {
+    show_menu(bt);
+  }
   else
+  {
     spdlog::warn("Unknown action {}", action);
+  }
 
   drag_start_button = -1;
   return true;
@@ -719,6 +760,77 @@ void Task::fullscreen(bool set) {
 }
 
 void Task::close() { zwlr_foreign_toplevel_handle_v1_close(handle_); }
+
+void Task::show_menu(GdkEventButton *event)
+{
+
+
+    auto menu = Gtk::make_managed<Gtk::Menu>();
+
+
+
+const auto *group = tbar_->group(app_id_);
+
+
+if (group != nullptr && group->size() > 1)
+{
+    auto info = Gtk::make_managed<Gtk::MenuItem>(
+        "Ventanas (" + std::to_string(group->size()) + ")");
+
+    info->set_sensitive(false);
+    menu->append(*info);
+
+for (auto *task : *group)
+{
+
+    auto item = Gtk::make_managed<Gtk::MenuItem>(task->title());
+
+    item->signal_activate().connect([task]()
+    {
+        task->activate();
+    });
+
+    menu->append(*item);
+}
+
+    menu->append(*Gtk::make_managed<Gtk::SeparatorMenuItem>());
+}
+
+    auto item_activate = Gtk::make_managed<Gtk::MenuItem>("Activar");
+    auto item_minimize = Gtk::make_managed<Gtk::MenuItem>("Minimizar");
+    auto item_maximize = Gtk::make_managed<Gtk::MenuItem>("Maximizar");
+    auto item_close = Gtk::make_managed<Gtk::MenuItem>("Cerrar");
+
+    item_activate->signal_activate().connect([this]()
+    {
+        activate();
+    });
+
+    item_minimize->signal_activate().connect([this]()
+    {
+        set_minimize_hint();
+        minimize(!minimized());
+    });
+
+    item_maximize->signal_activate().connect([this]()
+    {
+        maximize(!maximized());
+    });
+
+    item_close->signal_activate().connect([this]()
+    {
+        close();
+    });
+
+    menu->append(*item_activate);
+    menu->append(*item_minimize);
+    menu->append(*item_maximize);
+    menu->append(*item_close);
+
+    menu->show_all();
+
+    menu->popup_at_pointer(reinterpret_cast<GdkEvent*>(event));
+}
 
 /* Taskbar class implementation */
 static void handle_global(void *data, struct wl_registry *registry, uint32_t name,
@@ -943,7 +1055,60 @@ const std::vector<Glib::RefPtr<Gtk::IconTheme>> &Taskbar::icon_themes() const {
   return icon_themes_;
 }
 
-const std::unordered_set<std::string> &Taskbar::ignore_list() const { return ignore_list_; }
+bool Taskbar::has_visible_app(const std::string &app_id,
+                              const Task *except) const {
+  for (const auto &task : tasks_) {
+    if (task.get() == except)
+      continue;
+
+    if (task->app_id() == app_id && task->visible())
+      return true;
+  }
+
+  return false;
+}
+
+void Taskbar::add_to_group(Task *task)
+{
+  groups_[task->app_id()].push_back(task);
+
+}
+
+void Taskbar::remove_from_group(Task *task)
+{
+  auto it = groups_.find(task->app_id());
+
+  if (it == groups_.end())
+    return;
+
+  auto &group = it->second;
+
+  group.erase(std::remove(group.begin(), group.end(), task),
+              group.end());
+
+  if (group.empty())
+    groups_.erase(it);
+}
+
+const std::vector<Task *> *Taskbar::group(const std::string &app_id) const
+{
+
+
+
+  auto it = groups_.find(app_id);
+
+  if (it == groups_.end())
+  {
+    return nullptr;
+  }
+
+
+  return &it->second;
+}
+
+const std::unordered_set<std::string> &Taskbar::ignore_list() const {
+  return ignore_list_;
+}
 
 const std::map<std::string, std::string> &Taskbar::app_ids_replace_map() const {
   return app_ids_replace_map_;
