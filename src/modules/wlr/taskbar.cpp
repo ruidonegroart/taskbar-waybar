@@ -431,6 +431,7 @@ void Task::handle_app_id(const char *app_id) {
 
 if (grouped_) {
     tbar_->remove_from_group(this);
+
 }
 
 tbar_->add_to_group(this);
@@ -622,7 +623,9 @@ bool Task::handle_clicked(GdkEventButton *bt) {
   else if (action == "window-menu")
   {
     show_menu(bt);
-  }
+    return true;
+ 
+ }
   else
   {
     spdlog::warn("Unknown action {}", action);
@@ -759,11 +762,13 @@ void Task::fullscreen(bool set) {
     zwlr_foreign_toplevel_handle_v1_unset_fullscreen(handle_);
 }
 
-void Task::close() { zwlr_foreign_toplevel_handle_v1_close(handle_); }
+void Task::close()
+{
+    zwlr_foreign_toplevel_handle_v1_close(handle_);
+}
 
 void Task::show_menu(GdkEventButton *event)
 {
-
 
     auto menu = Gtk::make_managed<Gtk::Menu>();
 
@@ -817,10 +822,22 @@ for (auto *task : *group)
         maximize(!maximized());
     });
 
-    item_close->signal_activate().connect([this]()
+item_close->signal_activate().connect([this]()
+{
+    const auto *group = tbar_->group(app_id_);
+
+    if (group)
+    {
+        for (auto *task : *group)
+        {
+            task->close();
+        }
+    }
+    else
     {
         close();
-    });
+    }
+});
 
     menu->append(*item_activate);
     menu->append(*item_minimize);

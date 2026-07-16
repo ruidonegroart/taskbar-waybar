@@ -181,7 +181,8 @@ bool AModule::handleUserEvent(GdkEventButton* const& e) {
     else
       format.clear();
   }
-  if (!format.empty()) {
+  if (!format.empty() &&
+    format != "window-menu") {
     pid_.push_back(util::command::forkExec(format));
   }
   dp.emit();
