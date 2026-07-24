@@ -419,7 +419,15 @@ void Task::handle_app_id(const char *app_id) {
     spdlog::debug(fmt::format("Task ({}) overwriting app_id '{}' with '{}'", id_, app_id_, app_id));
   }
   app_id_ = app_id;
-  hide_if_ignored();
+
+spdlog::info(
+    "[HERMES] APP_ID"
+    " | task={} | app_id='{}' | title='{}'",
+    id_,
+    app_id_,
+    title_); 
+
+ hide_if_ignored();
 
   auto ids_replace_map = tbar_->app_ids_replace_map();
   if (ids_replace_map.count(app_id_)) {
@@ -431,15 +439,20 @@ void Task::handle_app_id(const char *app_id) {
 
 if (grouped_) {
     tbar_->remove_from_group(this);
-
+    grouped_ = false;
 }
 
-tbar_->add_to_group(this);
-grouped_ = true;
+spdlog::info(
+    "[HERMES] ADD_TO_GROUP"
+    " | task={} | app_id='{}' | grouped={}",
+    id_,
+    app_id_,
+    grouped_);
 
-  if (!with_icon_ && !with_name_) {
+if (!with_icon_ && !with_name_) {
     return;
-  }
+}
+
 
   set_app_info_from_app_id_list(app_id_);
   name_ = app_info_ ? app_info_->get_display_name() : app_id;
@@ -480,18 +493,29 @@ void Task::handle_output_enter(struct wl_output *output) {
 
 if (!button_visible_ && (tbar_->all_outputs() || tbar_->show_output(output))) {
 
-    if (!tbar_->has_visible_app(app_id_, this)) {
-        /* The task entered the output of the current bar make the button visible */
-        button.signal_size_allocate().connect_notify(
-            sigc::mem_fun(this, &Task::on_button_size_allocated));
+/* PRUEBA HERMES */
 
-        tbar_->add_button(button);
-        button.show();
-        button_visible_ = true;
+button.signal_size_allocate().connect_notify(
+    sigc::mem_fun(this, &Task::on_button_size_allocated));
 
-        spdlog::debug("{} now visible on {}", repr(), bar_.output->name);
-    } else {
-    }
+tbar_->add_button(button);
+button.show();
+button_visible_ = true;
+
+if (!grouped_) {
+
+    spdlog::info(
+        "[HERMES] GROUPING task={} app_id='{}'",
+        id_,
+        app_id_);
+
+    tbar_->add_to_group(this);
+    grouped_ = true;
+}
+
+spdlog::debug("{} now visible on {}", repr(), bar_.output->name);
+
+
 }
 
 }
@@ -555,6 +579,13 @@ void Task::handle_done() {
 
 void Task::handle_closed() {
   spdlog::debug("{} closed", repr());
+
+spdlog::info(
+      "[HERMES][HANDLE_CLOSED] task={} app_id='{}' title='{}' visible={}",
+      id_,
+      app_id_,
+      title_,
+      button_visible_);
 
 
   tbar_->remove_from_group(this);
@@ -1094,6 +1125,9 @@ void Taskbar::handle_finished() {
 }
 
 void Taskbar::add_button(Gtk::Button &bt) {
+
+spdlog::info("[HERMES][ADD_BUTTON]");
+
   box_.pack_start(bt, false, false);
   box_.get_style_context()->remove_class("empty");
 }
@@ -1101,6 +1135,9 @@ void Taskbar::add_button(Gtk::Button &bt) {
 void Taskbar::move_button(Gtk::Button &bt, int pos) { box_.reorder_child(bt, pos); }
 
 void Taskbar::remove_button(Gtk::Button &bt) {
+
+spdlog::info("[HERMES][REMOVE_BUTTON]");
+
   box_.remove(bt);
   if (box_.get_children().empty()) {
     box_.get_style_context()->add_class("empty");
@@ -1108,6 +1145,13 @@ void Taskbar::remove_button(Gtk::Button &bt) {
 }
 
 void Taskbar::remove_task(uint32_t id) {
+
+  spdlog::info(
+      "[HERMES][REMOVE_TASK] id={} tareas_antes={}",
+      id,
+      tasks_.size());
+
+
   auto it = std::find_if(std::begin(tasks_), std::end(tasks_),
                          [id](const TaskPtr &p) { return p->id() == id; });
 
@@ -1146,12 +1190,24 @@ bool Taskbar::has_visible_app(const std::string &app_id,
 
 void Taskbar::add_to_group(Task *task)
 {
-  groups_[task->app_id()].push_back(task);
+    groups_[task->app_id()].push_back(task);
 
+    spdlog::info(
+        "[HERMES][ADD_TO_GROUP] refrescando '{}'",
+        task->app_id());
+
+    refresh_group(task->app_id());
 }
 
 void Taskbar::remove_from_group(Task *task)
+
 {
+
+spdlog::info(
+    "[HERMES][REMOVE_GROUP] app_id='{}'",
+    task->app_id());
+
+
   auto it = groups_.find(task->app_id());
 
   if (it == groups_.end())
@@ -1159,11 +1215,56 @@ void Taskbar::remove_from_group(Task *task)
 
   auto &group = it->second;
 
-  group.erase(std::remove(group.begin(), group.end(), task),
-              group.end());
+spdlog::info(
+    "[HERMES][GROUP] antes de borrar app_id='{}' ventanas={}",
+    task->app_id(),
+    group.size());
 
-  if (group.empty())
+group.erase(std::remove(group.begin(), group.end(), task),
+            group.end());
+
+if (group.empty()) {
     groups_.erase(it);
+} else {
+    refresh_group(task->app_id());
+}
+
+}
+
+void Taskbar::refresh_group(const std::string &app_id)
+{
+    const auto *group = this->group(app_id);
+
+    if (group == nullptr)
+        return;
+
+    bool first = true;
+
+    for (Task *task : *group)
+    {
+        if (!task->visible())
+            continue;
+
+        if (first)
+        {
+            if (!task->button.get_parent())
+            {
+                spdlog::info("[HERMES][REFRESH] mostrar {}", task->id());
+                add_button(task->button);
+                task->button.show();
+            }
+
+            first = false;
+        }
+        else
+        {
+            if (task->button.get_parent())
+            {
+                spdlog::info("[HERMES][REFRESH] ocultar {}", task->id());
+                remove_button(task->button);
+            }
+        }
+    }
 }
 
 const std::vector<Task *> *Taskbar::group(const std::string &app_id) const

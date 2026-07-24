@@ -192,9 +192,12 @@ class Taskbar : public waybar::AModule {
   bool has_visible_app(const std::string &app_id,
                      const Task *except = nullptr) const;
 
+  void update_group_visibility(const std::string &app_id);
+
   void add_to_group(Task *task);
   void remove_from_group(Task *task);
   const std::vector<Task *> *group(const std::string &app_id) const;
+  void refresh_group(const std::string &app_id);
 
 };
 
