@@ -17,6 +17,11 @@
 #include <memory>
 #include <sstream>
 #include <utility>
+#include <cstddef>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <climits>
+#include <gdkmm/pixbuf.h>
 
 #include "gdkmm/general.h"
 #include "glibmm/error.h"
@@ -31,6 +36,487 @@
 #include "util/string.hpp"
 
 namespace waybar::modules::wlr {
+
+// HERMES: estado de captura individual por ventana.
+struct HermesCaptureState
+{
+    Taskbar *owner = nullptr;
+
+    ext_foreign_toplevel_handle_v1 *handle = nullptr;
+    ext_image_capture_source_v1 *source = nullptr;
+
+    ext_image_copy_capture_session_v1 *session = nullptr;
+    ext_image_copy_capture_frame_v1 *frame = nullptr;
+
+    wl_shm *shm = nullptr;
+    wl_buffer *buffer = nullptr;
+
+    void *shm_data = nullptr;
+    size_t shm_size = 0;
+
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t format = 0;
+    std::vector<uint32_t> shm_formats;
+
+    bool have_size = false;
+    bool have_format = false;
+    bool constraints_done = false;
+    bool captured = false;
+
+    std::string app_id;
+    std::string title;
+
+    Glib::RefPtr<Gdk::Pixbuf> pixbuf;
+
+    ~HermesCaptureState()
+    {
+        if (frame)
+            ext_image_copy_capture_frame_v1_destroy(frame);
+
+        if (session)
+            ext_image_copy_capture_session_v1_destroy(session);
+
+        if (source)
+            ext_image_capture_source_v1_destroy(source);
+
+        if (buffer)
+            wl_buffer_destroy(buffer);
+
+        if (shm_data && shm_data != MAP_FAILED)
+            munmap(shm_data, shm_size);
+    }
+};
+
+// HERMES: crear un búfer de memoria compartida para la captura.
+static bool hermes_capture_create_buffer(HermesCaptureState *state)
+{
+    if (!state || !state->shm || !state->width || !state->height ||
+        !state->have_format || !state->have_size)
+        return false;
+
+    if (state->width > static_cast<uint32_t>(INT_MAX / 4))
+        return false;
+
+    const uint32_t stride = state->width * 4;
+    const uint64_t total_size =
+        static_cast<uint64_t>(stride) * state->height;
+
+    if (total_size > static_cast<uint64_t>(INT_MAX))
+        return false;
+
+    const size_t size = static_cast<size_t>(total_size);
+
+    char filename[] = "/tmp/hermes-capture-XXXXXX";
+    int fd = mkstemp(filename);
+
+    if (fd < 0)
+    {
+        spdlog::error("[HERMES][CAPTURE] No se pudo crear memoria temporal");
+        return false;
+    }
+
+    unlink(filename);
+
+    if (ftruncate(fd, static_cast<off_t>(size)) < 0)
+    {
+        close(fd);
+        return false;
+    }
+
+    void *memory = mmap(
+        nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+    if (memory == MAP_FAILED)
+    {
+        close(fd);
+        return false;
+    }
+
+    wl_shm_pool *pool =
+        wl_shm_create_pool(state->shm, fd, static_cast<int32_t>(size));
+
+    close(fd);
+
+    if (!pool)
+    {
+        munmap(memory, size);
+        return false;
+    }
+
+    state->buffer = wl_shm_pool_create_buffer(
+        pool,
+        0,
+        static_cast<int32_t>(state->width),
+        static_cast<int32_t>(state->height),
+        static_cast<int32_t>(stride),
+        state->format);
+
+    wl_shm_pool_destroy(pool);
+
+    if (!state->buffer)
+    {
+        munmap(memory, size);
+        return false;
+    }
+
+    state->shm_data = memory;
+    state->shm_size = size;
+
+    spdlog::info(
+        "[HERMES][CAPTURE] Búfer creado: {}x{}",
+        state->width,
+        state->height);
+
+    return true;
+}
+
+extern const struct ext_image_copy_capture_frame_v1_listener
+    hermes_capture_frame_listener;
+
+// HERMES: solicitar un fotograma.
+static void hermes_capture_request_frame(HermesCaptureState *state)
+{
+    if (!state || !state->session || !state->buffer || state->frame)
+        return;
+
+    state->frame =
+        ext_image_copy_capture_session_v1_create_frame(state->session);
+
+    if (!state->frame)
+    {
+        state->captured = true;
+        return;
+    }
+    ext_image_copy_capture_frame_v1_add_listener(
+        state->frame,
+        &hermes_capture_frame_listener,
+        state);
+
+    ext_image_copy_capture_frame_v1_attach_buffer(
+        state->frame, state->buffer);
+
+    ext_image_copy_capture_frame_v1_damage_buffer(
+        state->frame, 0, 0,
+        static_cast<int32_t>(state->width),
+        static_cast<int32_t>(state->height));
+
+    ext_image_copy_capture_frame_v1_capture(state->frame);
+}
+
+// HERMES: recibir dimensiones de la ventana.
+static void hermes_capture_buffer_size(
+    void *data,
+    ext_image_copy_capture_session_v1 *session,
+    uint32_t width,
+    uint32_t height)
+{
+    auto *state = static_cast<HermesCaptureState *>(data);
+    if (!state || state->session != session)
+        return;
+
+    state->width = width;
+    state->height = height;
+    state->have_size = true;
+}
+
+// HERMES: seleccionar formato compatible con memoria compartida.
+// HERMES: registrar todos los formatos SHM anunciados por wlroots.
+static void hermes_capture_shm_format(
+    void *data,
+    ext_image_copy_capture_session_v1 *session,
+    uint32_t format)
+{
+    auto *state = static_cast<HermesCaptureState *>(data);
+    if (!state || state->session != session)
+        return;
+
+    if (std::find(state->shm_formats.begin(), state->shm_formats.end(), format) ==
+        state->shm_formats.end())
+    {
+        state->shm_formats.push_back(format);
+    }
+
+    spdlog::info(
+        "[HERMES][CAPTURE] Formato SHM anunciado: 0x{:08x}", format);
+}
+
+
+static void hermes_capture_dmabuf_device(
+    void *data,
+    ext_image_copy_capture_session_v1 *session,
+    wl_array *device)
+{
+}
+
+static void hermes_capture_dmabuf_format(
+    void *data,
+    ext_image_copy_capture_session_v1 *session,
+    uint32_t format,
+    wl_array *modifiers)
+{
+}
+
+// HERMES: todas las restricciones de captura fueron recibidas.
+// HERMES: elegir un formato SHM que el conversor pueda interpretar.
+static bool hermes_capture_select_shm_format(HermesCaptureState *state)
+{
+    if (!state)
+        return false;
+
+    const uint32_t preferred_formats[] = {
+        WL_SHM_FORMAT_XRGB8888,
+        WL_SHM_FORMAT_ARGB8888,
+        WL_SHM_FORMAT_XBGR8888,
+        WL_SHM_FORMAT_ABGR8888,
+    };
+
+    for (uint32_t candidate : preferred_formats)
+    {
+        if (std::find(state->shm_formats.begin(), state->shm_formats.end(), candidate) !=
+            state->shm_formats.end())
+        {
+            state->format = candidate;
+            state->have_format = true;
+            return true;
+        }
+    }
+
+    state->have_format = false;
+    return false;
+}
+
+// HERMES: todas las restricciones de captura fueron recibidas.
+static void hermes_capture_session_done(
+    void *data,
+    ext_image_copy_capture_session_v1 *session)
+{
+    auto *state = static_cast<HermesCaptureState *>(data);
+    if (!state || state->session != session)
+        return;
+
+    state->constraints_done = true;
+
+    if (!state->have_size || state->width == 0 || state->height == 0)
+    {
+        spdlog::warn("[HERMES][CAPTURE] La sesión no entregó dimensiones válidas");
+        state->captured = true;
+        return;
+    }
+
+    if (!hermes_capture_select_shm_format(state))
+    {
+        spdlog::warn(
+            "[HERMES][CAPTURE] No hay formato SHM compatible ({} formatos anunciados)",
+            state->shm_formats.size());
+        state->captured = true;
+        return;
+    }
+
+    spdlog::info(
+        "[HERMES][CAPTURE] Formato seleccionado: 0x{:08x}, tamaño: {}x{}",
+        state->format, state->width, state->height);
+
+    if (!state->buffer)
+    {
+        if (!hermes_capture_create_buffer(state))
+        {
+            state->captured = true;
+            return;
+        }
+    }
+
+    hermes_capture_request_frame(state);
+}
+
+
+static void hermes_capture_session_stopped(
+    void *data,
+    ext_image_copy_capture_session_v1 *session)
+{
+    auto *state = static_cast<HermesCaptureState *>(data);
+    if (!state || state->session != session)
+        return;
+
+    ext_image_copy_capture_session_v1_destroy(state->session);
+    state->session = nullptr;
+    state->captured = true;
+}
+
+static const struct ext_image_copy_capture_session_v1_listener
+    hermes_capture_session_listener = {
+        .buffer_size = hermes_capture_buffer_size,
+        .shm_format = hermes_capture_shm_format,
+        .dmabuf_device = hermes_capture_dmabuf_device,
+        .dmabuf_format = hermes_capture_dmabuf_format,
+        .done = hermes_capture_session_done,
+        .stopped = hermes_capture_session_stopped,
+    };
+
+// HERMES: metadatos del fotograma.
+static void hermes_capture_frame_transform(
+    void *data,
+    ext_image_copy_capture_frame_v1 *frame,
+    uint32_t transform)
+{
+}
+
+static void hermes_capture_frame_damage(
+    void *data,
+    ext_image_copy_capture_frame_v1 *frame,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height)
+{
+}
+
+static void hermes_capture_frame_presentation_time(
+    void *data,
+    ext_image_copy_capture_frame_v1 *frame,
+    uint32_t tv_sec_hi,
+    uint32_t tv_sec_lo,
+    uint32_t tv_nsec)
+{
+}
+
+// HERMES: convertir el fotograma recibido en un Gdk::Pixbuf.
+static void hermes_capture_frame_ready(
+    void *data,
+    ext_image_copy_capture_frame_v1 *frame)
+{
+    auto *state = static_cast<HermesCaptureState *>(data);
+
+    if (state && state->shm_data && state->width && state->height)
+    {
+        const bool alpha =
+            state->format == WL_SHM_FORMAT_ARGB8888 ||
+            state->format == WL_SHM_FORMAT_ABGR8888;
+        const bool bgra_memory =
+            state->format == WL_SHM_FORMAT_ARGB8888 ||
+            state->format == WL_SHM_FORMAT_XRGB8888;
+
+        auto pixbuf = Gdk::Pixbuf::create(
+            Gdk::COLORSPACE_RGB,
+            alpha,
+            8,
+            static_cast<int>(state->width),
+            static_cast<int>(state->height));
+
+        if (pixbuf)
+        {
+            const auto *source =
+                static_cast<const uint8_t *>(state->shm_data);
+
+            auto *destination = pixbuf->get_pixels();
+
+            const int destination_stride = pixbuf->get_rowstride();
+            const int channels = pixbuf->get_n_channels();
+            const uint32_t source_stride = state->width * 4;
+
+            for (uint32_t y = 0; y < state->height; ++y)
+            {
+                for (uint32_t x = 0; x < state->width; ++x)
+                {
+                    const auto *src =
+                        source + y * source_stride + x * 4;
+
+                    auto *dst =
+                        destination + y * destination_stride + x * channels;
+
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                    if (bgra_memory)
+                    {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                    }
+                    else
+                    {
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                    }
+
+                    if (alpha)
+                        dst[3] = src[3];
+#else
+                    if (bgra_memory)
+                    {
+                        dst[0] = src[1];
+                        dst[1] = src[2];
+                        dst[2] = src[3];
+                    }
+                    else
+                    {
+                        dst[0] = src[3];
+                        dst[1] = src[2];
+                        dst[2] = src[1];
+                    }
+
+                    if (alpha)
+                        dst[3] = src[0];
+#endif
+                }
+            }
+
+            const double factor = std::min(
+                1.0,
+                std::min(
+                    480.0 / pixbuf->get_width(),
+                    270.0 / pixbuf->get_height()));
+
+            const int preview_width = std::max(
+                1, static_cast<int>(pixbuf->get_width() * factor));
+
+            const int preview_height = std::max(
+                1, static_cast<int>(pixbuf->get_height() * factor));
+
+            auto preview = pixbuf->scale_simple(
+                preview_width,
+                preview_height,
+                Gdk::InterpType::INTERP_BILINEAR);
+
+            state->pixbuf = preview ? preview : pixbuf;
+            state->captured = true;
+
+            spdlog::info("[HERMES][CAPTURE] Imagen recibida correctamente");
+        }
+    }
+
+    state->frame = nullptr;
+    ext_image_copy_capture_frame_v1_destroy(frame);
+}
+
+// HERMES: gestionar errores de captura.
+static void hermes_capture_frame_failed(
+    void *data,
+    ext_image_copy_capture_frame_v1 *frame,
+    uint32_t reason)
+{
+    auto *state = static_cast<HermesCaptureState *>(data);
+
+    spdlog::warn(
+        "[HERMES][CAPTURE] Falló la captura. Motivo: {}",
+        reason);
+
+    if (state)
+    {
+        state->frame = nullptr;
+        state->captured = true;
+    }
+
+    ext_image_copy_capture_frame_v1_destroy(frame);
+}
+
+const struct ext_image_copy_capture_frame_v1_listener
+    hermes_capture_frame_listener = {
+        .transform = hermes_capture_frame_transform,
+        .damage = hermes_capture_frame_damage,
+        .presentation_time = hermes_capture_frame_presentation_time,
+        .ready = hermes_capture_frame_ready,
+        .failed = hermes_capture_frame_failed,
+    };
 
 /* Icon loading functions */
 static std::vector<std::string> search_prefix() {
@@ -315,6 +801,26 @@ Task::Task(const waybar::Bar &bar, const Json::Value &config, Taskbar *tbar,
   content_.show();
   button.add(content_);
 
+  // HERMES: popover compacto; el contenido largo queda dentro del scroll.
+  preview_popover_ = Gtk::make_managed<Gtk::Popover>();
+  preview_popover_->set_relative_to(button);
+  preview_popover_->set_position(Gtk::POS_BOTTOM);
+  gtk_popover_set_modal(preview_popover_->gobj(), FALSE);
+  preview_popover_->set_border_width(6);
+
+  preview_scroll_ = Gtk::make_managed<Gtk::ScrolledWindow>();
+  preview_scroll_->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
+
+  preview_box_ = Gtk::make_managed<Gtk::Box>(
+      Gtk::ORIENTATION_HORIZONTAL, 2);
+  preview_scroll_->add(*preview_box_);
+  preview_popover_->add(*preview_scroll_);
+  preview_popover_->add_events(Gdk::ENTER_NOTIFY_MASK | Gdk::LEAVE_NOTIFY_MASK);
+  preview_popover_->signal_enter_notify_event().connect(
+      sigc::mem_fun(*this, &Task::handle_preview_enter), false);
+  preview_popover_->signal_leave_notify_event().connect(
+      sigc::mem_fun(*this, &Task::handle_preview_leave), false);
+
   format_before_.clear();
   format_after_.clear();
 
@@ -359,11 +865,17 @@ Task::Task(const waybar::Bar &bar, const Json::Value &config, Taskbar *tbar,
       config_["on-click-right"].isString()) {
   }
 
-  button.add_events(Gdk::BUTTON_PRESS_MASK);
+  button.add_events(Gdk::BUTTON_PRESS_MASK | Gdk::ENTER_NOTIFY_MASK | Gdk::LEAVE_NOTIFY_MASK);
   button.signal_button_release_event().connect(sigc::mem_fun(*this, &Task::handle_clicked), false);
 
   button.signal_motion_notify_event().connect(sigc::mem_fun(*this, &Task::handle_motion_notify),
                                               false);
+  button.signal_enter_notify_event().connect(
+      sigc::mem_fun(*this, &Task::handle_preview_enter), false);
+
+  button.signal_leave_notify_event().connect(
+      sigc::mem_fun(*this, &Task::handle_preview_leave), false);
+
 
   button.drag_source_set(target_entries, Gdk::BUTTON1_MASK, Gdk::ACTION_MOVE);
   button.drag_dest_set(target_entries, Gtk::DEST_DEFAULT_ALL, Gdk::ACTION_MOVE);
@@ -383,6 +895,11 @@ button.signal_drag_leave().connect(
 }
 
 Task::~Task() {
+
+  if (preview_hide_timeout_.connected())
+    preview_hide_timeout_.disconnect();
+  if (preview_show_timeout_.connected())
+    preview_show_timeout_.disconnect();
 
  if (drag_hover_timeout_.connected())
       drag_hover_timeout_.disconnect();
@@ -716,6 +1233,223 @@ bool Task::handle_motion_notify(GdkEventMotion *mn) {
   return false;
 }
 
+// HERMES: mostrar la miniatura al entrar en el botón.
+// HERMES: mostrar una tarjeta compacta por cada ventana del grupo.
+bool Task::handle_preview_enter(GdkEventCrossing *event)
+{
+    if (preview_hide_timeout_.connected())
+        preview_hide_timeout_.disconnect();
+
+    if (!preview_popover_ || !preview_box_)
+        return false;
+
+    // Si el popup ya está abierto, el cursor está entrando en su contenido.
+    if (preview_popover_->get_visible())
+        return false;
+
+    // No iniciar una segunda captura mientras esperamos la primera.
+    if (preview_show_timeout_.connected())
+        return false;
+
+    // Crear sesiones nuevas para capturar el contenido actual al pasar el cursor.
+    tbar_->refresh_capture_previews(app_id_);
+    preview_capture_wait_count_ = 0;
+
+    // Esperar a que Wayland entregue los fotogramas antes de construir las tarjetas.
+    preview_show_timeout_ = Glib::signal_timeout().connect(
+        sigc::mem_fun(*this, &Task::on_preview_capture_timeout),
+        50);
+
+    return false;
+}
+
+bool Task::on_preview_capture_timeout()
+{
+    ++preview_capture_wait_count_;
+
+    constexpr unsigned int max_wait_checks = 30;  // 1,5 segundos como máximo.
+    const bool ready = tbar_->capture_previews_ready(app_id_);
+
+    if (!ready && preview_capture_wait_count_ < max_wait_checks)
+        return true;
+
+    if (!ready)
+    {
+        spdlog::warn(
+            "[HERMES][PREVIEW] Tiempo de espera agotado para las capturas de '{}'",
+            app_id_);
+    }
+
+    show_preview();
+    return false;
+}
+
+void Task::show_preview()
+{
+    if (!preview_popover_ || !preview_box_ || preview_popover_->get_visible())
+        return;
+
+    auto old_children = preview_box_->get_children();
+    for (auto *child : old_children)
+        preview_box_->remove(*child);
+
+    const auto *group = tbar_->group(app_id_);
+    std::vector<Task *> windows;
+
+    if (group && !group->empty())
+        windows.assign(group->begin(), group->end());
+    else
+        windows.push_back(this);
+
+    // Reunir primero las capturas disponibles para dimensionar todas las tarjetas juntas.
+    std::vector<std::pair<Task *, Glib::RefPtr<Gdk::Pixbuf>>> previews;
+
+    for (Task *window : windows)
+    {
+        if (!window)
+            continue;
+
+        auto pixbuf = tbar_->get_capture_preview(
+            window->app_id(), window->title());
+
+        if (pixbuf)
+            previews.emplace_back(window, pixbuf);
+    }
+
+    const unsigned int cards = static_cast<unsigned int>(previews.size());
+    if (cards == 0)
+        return;
+
+    // Ajustar el ancho del popup al monitor y reducir las tarjetas si hace falta.
+    GdkRectangle monitor_geometry{};
+    gdk_monitor_get_geometry(bar_.output->monitor->gobj(), &monitor_geometry);
+
+    const int monitor_width = monitor_geometry.width > 0 ? monitor_geometry.width : 1280;
+    const int max_popup_width = std::max(240, monitor_width * 90 / 100);
+
+    constexpr int max_card_width = 200;
+    constexpr int min_card_width = 120;
+    constexpr int card_gap = 8;
+    constexpr int card_frame = 4;
+    constexpr int popup_padding = 12;
+
+    const int count = static_cast<int>(cards);
+    const int available_card_width = std::max(
+        1,
+        max_popup_width - (popup_padding * 2) - card_gap * (count - 1));
+
+    const int card_width = std::max(
+        min_card_width,
+        std::min(max_card_width, available_card_width / count - card_frame));
+    const int card_height = std::max(1, card_width * 9 / 16);
+
+    const int content_width =
+        count * (card_width + card_frame) + card_gap * (count - 1);
+    const int popup_width = std::min(
+        max_popup_width, content_width + popup_padding * 2);
+
+    preview_scroll_->set_size_request(popup_width, -1);
+
+    for (const auto &preview : previews)
+    {
+        Task *window = preview.first;
+        const auto &pixbuf = preview.second;
+
+        const double scale = std::min(
+            static_cast<double>(card_width) / pixbuf->get_width(),
+            static_cast<double>(card_height) / pixbuf->get_height());
+
+        const int scaled_width = std::max(
+            1, static_cast<int>(pixbuf->get_width() * scale));
+        const int scaled_height = std::max(
+            1, static_cast<int>(pixbuf->get_height() * scale));
+
+        auto thumbnail = pixbuf->scale_simple(
+            scaled_width, scaled_height, Gdk::InterpType::INTERP_BILINEAR);
+
+        auto *image = Gtk::make_managed<Gtk::Image>();
+        image->set_size_request(card_width, card_height);
+        image->set(thumbnail ? thumbnail : pixbuf);
+
+        auto *card_button = Gtk::make_managed<Gtk::Button>();
+        card_button->set_relief(Gtk::RELIEF_NONE);
+        card_button->set_size_request(card_width + card_frame, card_height + card_frame);
+        card_button->set_has_tooltip(false);
+        card_button->add(*image);
+
+        // Seleccionar y activar exactamente esa ventana.
+        card_button->signal_clicked().connect(
+            [this, window]()
+            {
+                if (preview_hide_timeout_.connected())
+                    preview_hide_timeout_.disconnect();
+
+                if (window->minimized())
+                    window->minimize(false);
+
+                window->activate();
+
+                if (preview_popover_)
+                    preview_popover_->popdown();
+            });
+
+        preview_box_->pack_start(*card_button, false, false);
+    }
+
+    // Anclar en el borde inferior del botón y preferir siempre POS_BOTTOM.
+    GdkRectangle anchor_rect;
+    anchor_rect.x = 0;
+    anchor_rect.y = std::max(0, button.get_allocated_height() - 1);
+    anchor_rect.width = std::max(1, button.get_allocated_width());
+    anchor_rect.height = 1;
+    gtk_popover_set_pointing_to(preview_popover_->gobj(), &anchor_rect);
+
+    // No limitar el popup a los 50 px de alto de la ventana de Waybar.
+    // El anclaje apunta al borde inferior real del botón.
+    gtk_popover_set_constrain_to(
+        preview_popover_->gobj(), GTK_POPOVER_CONSTRAINT_NONE);
+
+    preview_popover_->show_all();
+    preview_popover_->popup();
+
+    // Recalcular la posición preferida después de mostrar y medir el popup.
+    gtk_popover_set_position(preview_popover_->gobj(), GTK_POS_BOTTOM);
+
+    spdlog::debug(
+        "[HERMES][PREVIEW] Mostrando {} miniaturas de '{}'",
+        cards, app_id_);
+}
+
+bool Task::handle_preview_leave(GdkEventCrossing *event)
+{
+    if (preview_show_timeout_.connected())
+    {
+        preview_show_timeout_.disconnect();
+        preview_capture_wait_count_ = 0;
+        return false;
+    }
+
+
+ // Ignorar movimientos hacia los elementos internos del popup.
+    if (event && event->detail == GDK_NOTIFY_INFERIOR)
+        return false;
+
+    if (preview_hide_timeout_.connected())
+        preview_hide_timeout_.disconnect();
+
+    preview_hide_timeout_ = Glib::signal_timeout().connect(
+        [this]()
+        {
+            if (preview_popover_ && preview_popover_->get_visible())
+                preview_popover_->popdown();
+            return false;
+        },
+        200);
+
+    return false;
+}
+
+
 void Task::handle_drag_data_get(const Glib::RefPtr<Gdk::DragContext> &context,
                                 Gtk::SelectionData &selection_data, guint info, guint time) {
   spdlog::debug("drag_data_get");
@@ -875,16 +1609,9 @@ void Task::update() {
     text_after_.show();
   }
 
-  if (!format_tooltip_.empty()) {
-    auto txt =
-        fmt::format(fmt::runtime(format_tooltip_), fmt::arg("title", title), fmt::arg("name", name),
-                    fmt::arg("app_id", app_id), fmt::arg("state", state_string()),
-                    fmt::arg("short_state", state_string(true)));
-    if (markup)
-      button.set_tooltip_markup(txt);
-    else
-      button.set_tooltip_text(txt);
-  }
+  // HERMES: sin tooltip de texto; la vista previa muestra solo miniaturas.
+  button.set_has_tooltip(false);
+  button.set_tooltip_text("");
 }
 
 void Task::maximize(bool set) {
@@ -1063,13 +1790,90 @@ item_close->signal_activate().connect([this]()
 }
 
 /* Taskbar class implementation */
+
+
+static void capture_list_toplevel(
+    void *data,
+    struct ext_foreign_toplevel_list_v1 *manager,
+    struct ext_foreign_toplevel_handle_v1 *handle)
+{
+    static_cast<Taskbar *>(data)->handle_capture_toplevel(handle);
+}
+
+static void capture_list_finished(
+    void *data,
+    struct ext_foreign_toplevel_list_v1 *manager)
+{
+    spdlog::debug("[HERMES][CAPTURE] Toplevel list finished");
+}
+
+static const struct ext_foreign_toplevel_list_v1_listener capture_list_listener = {
+    .toplevel = capture_list_toplevel,
+    .finished = capture_list_finished,
+};
+
+static void capture_handle_done(
+    void *data,
+    struct ext_foreign_toplevel_handle_v1 *handle)
+{
+}
+
+static void capture_handle_title(
+    void *data,
+    struct ext_foreign_toplevel_handle_v1 *handle,
+    const char *title)
+{
+    auto *state = static_cast<HermesCaptureState *>(data);
+    if (state)
+        state->title = title ? title : "";
+}
+
+static void capture_handle_app_id(
+    void *data,
+    struct ext_foreign_toplevel_handle_v1 *handle,
+    const char *app_id)
+{
+    auto *state = static_cast<HermesCaptureState *>(data);
+    if (state)
+        state->app_id = app_id ? app_id : "";
+}
+
+static void capture_handle_identifier(
+    void *data,
+    struct ext_foreign_toplevel_handle_v1 *handle,
+    const char *identifier)
+{
+}
+
+static void capture_handle_closed(
+    void *data,
+    struct ext_foreign_toplevel_handle_v1 *handle)
+{
+    auto *state = static_cast<HermesCaptureState *>(data);
+    if (state && state->owner)
+        state->owner->handle_capture_closed(handle);
+}
+
+static const struct ext_foreign_toplevel_handle_v1_listener capture_handle_listener = {
+    .closed = capture_handle_closed,
+    .done = capture_handle_done,
+    .title = capture_handle_title,
+    .app_id = capture_handle_app_id,
+    .identifier = capture_handle_identifier,
+};
+
 static void handle_global(void *data, struct wl_registry *registry, uint32_t name,
                           const char *interface, uint32_t version) {
-  if (std::strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
+
+if (std::strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
     static_cast<Taskbar *>(data)->register_manager(registry, name, version);
   } else if (std::strcmp(interface, wl_seat_interface.name) == 0) {
     static_cast<Taskbar *>(data)->register_seat(registry, name, version);
+  } else {
+    static_cast<Taskbar *>(data)->register_capture_globals(
+        registry, name, interface, version);
   }
+
 }
 
 static void handle_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
@@ -1153,12 +1957,42 @@ Taskbar::Taskbar(const std::string &id, const waybar::Bar &bar, const Json::Valu
 }
 
 Taskbar::~Taskbar() {
+  struct wl_display *display = Client::inst()->wl_display;
+
+  if (ext_toplevel_manager_) {
+    ext_foreign_toplevel_list_v1_stop(ext_toplevel_manager_);
+    wl_display_roundtrip(display);
+  }
+
+  for (auto &entry : capture_states_) {
+    entry.second.reset();
+    ext_foreign_toplevel_handle_v1_destroy(entry.first);
+  }
+  capture_states_.clear();
+
+  if (ext_toplevel_manager_) {
+    ext_foreign_toplevel_list_v1_destroy(ext_toplevel_manager_);
+    ext_toplevel_manager_ = nullptr;
+  }
+
+  if (capture_source_manager_) {
+    ext_foreign_toplevel_image_capture_source_manager_v1_destroy(capture_source_manager_);
+    capture_source_manager_ = nullptr;
+  }
+
+  if (capture_manager_) {
+    ext_image_copy_capture_manager_v1_destroy(capture_manager_);
+    capture_manager_ = nullptr;
+  }
+
+  if (shm_) {
+    wl_shm_destroy(shm_);
+    shm_ = nullptr;
+  }
+
   if (manager_) {
-    struct wl_display *display = Client::inst()->wl_display;
     /*
-     * Send `stop` request and wait for one roundtrip.
-     * This is not quite correct as the protocol encourages us to wait for the .finished event,
-     * but it should work with wlroots foreign toplevel manager implementation.
+     * Send stop request and wait for the finished event.
      */
     zwlr_foreign_toplevel_manager_v1_stop(manager_);
     wl_display_roundtrip(display);
@@ -1237,6 +2071,282 @@ void Taskbar::register_seat(struct wl_registry *registry, uint32_t name, uint32_
 
   seat_ = static_cast<wl_seat *>(wl_registry_bind(registry, name, &wl_seat_interface, version));
 }
+
+// HERMES: registrar protocolos de captura.
+
+void Taskbar::register_capture_globals(
+    struct wl_registry *registry,
+    uint32_t name,
+    const char *interface,
+    uint32_t version)
+{
+    if (std::strcmp(interface, ext_foreign_toplevel_list_v1_interface.name) == 0)
+    {
+        version = std::min<uint32_t>(
+            version, ext_foreign_toplevel_list_v1_interface.version);
+
+        ext_toplevel_manager_ =
+            static_cast<ext_foreign_toplevel_list_v1 *>(
+                wl_registry_bind(
+                    registry, name,
+                    &ext_foreign_toplevel_list_v1_interface,
+                    version));
+
+        if (ext_toplevel_manager_)
+        {
+            ext_foreign_toplevel_list_v1_add_listener(
+                ext_toplevel_manager_,
+                &capture_list_listener,
+                this);
+
+            spdlog::info("[HERMES][CAPTURE] Toplevel list registered");
+        }
+    }
+    else if (std::strcmp(
+        interface,
+        ext_foreign_toplevel_image_capture_source_manager_v1_interface.name) == 0)
+    {
+        version = std::min<uint32_t>(
+            version,
+            ext_foreign_toplevel_image_capture_source_manager_v1_interface.version);
+
+        capture_source_manager_ =
+            static_cast<ext_foreign_toplevel_image_capture_source_manager_v1 *>(
+                wl_registry_bind(
+                    registry, name,
+                    &ext_foreign_toplevel_image_capture_source_manager_v1_interface,
+                    version));
+
+        spdlog::info("[HERMES][CAPTURE] Capture source manager registered");
+    }
+    else if (std::strcmp(
+        interface, ext_image_copy_capture_manager_v1_interface.name) == 0)
+    {
+        version = std::min<uint32_t>(
+            version, ext_image_copy_capture_manager_v1_interface.version);
+
+        capture_manager_ =
+            static_cast<ext_image_copy_capture_manager_v1 *>(
+                wl_registry_bind(
+                    registry, name,
+                    &ext_image_copy_capture_manager_v1_interface,
+                    version));
+
+        spdlog::info("[HERMES][CAPTURE] Image copy manager registered");
+    }
+    else if (std::strcmp(interface, wl_shm_interface.name) == 0)
+    {
+        version = std::min<uint32_t>(version, wl_shm_interface.version);
+
+        shm_ = static_cast<wl_shm *>(
+            wl_registry_bind(
+                registry, name, &wl_shm_interface, version));
+
+        spdlog::info("[HERMES][CAPTURE] Shared memory registered");
+    }
+}
+
+void Taskbar::handle_capture_toplevel(
+    struct ext_foreign_toplevel_handle_v1 *handle)
+{
+    if (!handle || capture_states_.count(handle))
+        return;
+
+    auto capture = std::make_unique<HermesCaptureState>();
+    capture->owner = this;
+    capture->handle = handle;
+    capture->shm = shm_;
+
+    auto *state = capture.get();
+    capture_states_.emplace(handle, std::move(capture));
+
+    ext_foreign_toplevel_handle_v1_add_listener(
+        handle, &capture_handle_listener, state);
+
+    if (!capture_source_manager_ || !capture_manager_ || !shm_)
+    {
+        spdlog::warn("[HERMES][CAPTURE] Faltan protocolos para capturar esta ventana");
+        return;
+    }
+
+    state->source =
+        ext_foreign_toplevel_image_capture_source_manager_v1_create_source(
+            capture_source_manager_, handle);
+
+    if (!state->source)
+    {
+        spdlog::warn("[HERMES][CAPTURE] No se pudo crear la fuente de imagen");
+        return;
+    }
+
+    // La fuente queda preparada, pero la sesión se crea solo cuando el usuario
+    // pasa el cursor por el icono de esta aplicación.
+    spdlog::debug("[HERMES][CAPTURE] Fuente preparada para ventana {}",
+                  static_cast<void *>(handle));
+}
+
+void Taskbar::handle_capture_closed(
+    struct ext_foreign_toplevel_handle_v1 *handle)
+{
+    if (!handle)
+        return;
+
+    capture_states_.erase(handle);
+    ext_foreign_toplevel_handle_v1_destroy(handle);
+
+    spdlog::debug("[HERMES][CAPTURE] Toplevel cerrado y recursos liberados");
+}
+
+Glib::RefPtr<Gdk::Pixbuf> Taskbar::get_capture_preview(
+    const std::string &app_id,
+    const std::string &title) const
+{
+    const HermesCaptureState *title_match = nullptr;
+
+    for (const auto &entry : capture_states_)
+    {
+        const auto *state = entry.second.get();
+
+        if (!state || !state->captured || !state->pixbuf)
+            continue;
+
+        if (state->title == title)
+        {
+            if (state->app_id == app_id)
+                return state->pixbuf;
+
+            if (!title_match)
+                title_match = state;
+        }
+    }
+
+    if (title_match)
+        return title_match->pixbuf;
+
+    return {};
+}
+
+
+// HERMES: iniciar una sesión nueva para capturar el contenido en el momento del hover.
+void Taskbar::refresh_capture_previews(const std::string &app_id)
+{
+    std::unordered_set<std::string> titles;
+    if (const auto *tasks = group(app_id))
+    {
+        for (const auto *task : *tasks)
+        {
+            if (task)
+                titles.insert(task->title());
+        }
+    }
+
+    unsigned int requested = 0;
+    for (auto &entry : capture_states_)
+    {
+        auto *state = entry.second.get();
+        if (!state)
+            continue;
+
+        const bool belongs_to_group =
+            (!app_id.empty() && state->app_id == app_id) ||
+            titles.count(state->title) != 0;
+        if (!belongs_to_group)
+            continue;
+
+        if (!state->source || !capture_manager_)
+        {
+            state->captured = true;
+            continue;
+        }
+
+        // Abandonar cualquier captura anterior y liberar su búfer.
+        if (state->frame)
+        {
+            ext_image_copy_capture_frame_v1_destroy(state->frame);
+            state->frame = nullptr;
+        }
+
+        if (state->session)
+        {
+            ext_image_copy_capture_session_v1_destroy(state->session);
+            state->session = nullptr;
+        }
+
+        if (state->buffer)
+        {
+            wl_buffer_destroy(state->buffer);
+            state->buffer = nullptr;
+        }
+
+        if (state->shm_data && state->shm_data != MAP_FAILED)
+        {
+            munmap(state->shm_data, state->shm_size);
+            state->shm_data = nullptr;
+            state->shm_size = 0;
+        }
+
+        state->width = 0;
+        state->height = 0;
+        state->format = 0;
+        state->have_size = false;
+        state->have_format = false;
+        state->constraints_done = false;
+        state->captured = false;
+        state->pixbuf = {};
+        state->shm_formats.clear();
+
+        // La primera captura de una sesión nueva se entrega sin esperar otro cambio visual.
+        state->session = ext_image_copy_capture_manager_v1_create_session(
+            capture_manager_, state->source, 0);
+
+        if (!state->session)
+        {
+            spdlog::warn(
+                "[HERMES][CAPTURE] No se pudo renovar la sesión de '{}'",
+                state->title);
+            state->captured = true;
+            continue;
+        }
+
+        ext_image_copy_capture_session_v1_add_listener(
+            state->session, &hermes_capture_session_listener, state);
+        ++requested;
+    }
+
+    spdlog::debug(
+        "[HERMES][CAPTURE] Solicitadas {} capturas nuevas para '{}'",
+        requested, app_id);
+}
+
+// HERMES: comprobar si todas las ventanas conocidas del grupo ya tienen una captura nueva.
+bool Taskbar::capture_previews_ready(const std::string &app_id) const
+{
+    std::unordered_set<std::string> titles;
+    if (const auto *tasks = group(app_id))
+    {
+        for (const auto *task : *tasks)
+        {
+            if (task)
+                titles.insert(task->title());
+        }
+    }
+
+    for (const auto &entry : capture_states_)
+    {
+        const auto *state = entry.second.get();
+        if (!state)
+            continue;
+
+        const bool belongs_to_group =
+            (!app_id.empty() && state->app_id == app_id) ||
+            titles.count(state->title) != 0;
+        if (belongs_to_group && !state->captured)
+            return false;
+    }
+
+    return true;
+}
+
 
 void Taskbar::handle_toplevel_create(struct zwlr_foreign_toplevel_handle_v1 *tl_handle) {
   tasks_.push_back(std::make_unique<Task>(bar_, config_, this, tl_handle, seat_));

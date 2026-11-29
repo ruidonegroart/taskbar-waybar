@@ -4,12 +4,14 @@
 #include <gtkmm/popover.h>
 
 #include <gdk/gdk.h>
+#include <gdkmm/pixbuf.h>
 #include <glibmm/refptr.h>
 #include <gtkmm/box.h>
 #include <gtkmm/button.h>
 #include <gtkmm/icontheme.h>
 #include <gtkmm/image.h>
 #include <gtkmm/label.h>
+#include <gtkmm/scrolledwindow.h>
 #include <wayland-client.h>
 
 #include <map>
@@ -25,6 +27,10 @@
 #include "giomm/desktopappinfo.h"
 #include "util/json.hpp"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
+#include "ext-image-capture-source-v1-client-protocol.h"
+#include "ext-image-copy-capture-v1-client-protocol.h"
+
 
 namespace waybar::modules::wlr {
 
@@ -66,6 +72,12 @@ class Task {
 
   Gtk::Box content_;
   Gtk::Image icon_;
+  Gtk::Popover *preview_popover_ = nullptr;
+  sigc::connection preview_hide_timeout_;
+  sigc::connection preview_show_timeout_;
+  unsigned int preview_capture_wait_count_ = 0;
+  Gtk::ScrolledWindow *preview_scroll_ = nullptr;
+  Gtk::Box *preview_box_ = nullptr;
   Gtk::Label text_before_;
   Gtk::Label text_after_;
   Glib::RefPtr<Gio::DesktopAppInfo> app_info_;
@@ -109,6 +121,8 @@ class Task {
   bool image_load_icon(Gtk::Image &image, const Glib::RefPtr<Gtk::IconTheme> &icon_theme,
                        Glib::RefPtr<Gio::DesktopAppInfo> app_info, int size);
   void hide_if_ignored();
+  bool on_preview_capture_timeout();
+  void show_preview();
 
  // HERMES DRAG HOVER
   bool handle_drag_motion(
@@ -152,6 +166,8 @@ class Task {
   bool handle_clicked(GdkEventButton *);
   bool handle_button_release(GdkEventButton *);
   bool handle_motion_notify(GdkEventMotion *);
+  bool handle_preview_enter(GdkEventCrossing *);
+  bool handle_preview_leave(GdkEventCrossing *);
   void handle_drag_data_get(const Glib::RefPtr<Gdk::DragContext> &context,
                             Gtk::SelectionData &selection_data, guint info, guint time);
   void handle_drag_data_received(const Glib::RefPtr<Gdk::DragContext> &context, int x, int y,
@@ -176,6 +192,8 @@ class Task {
 
 using TaskPtr = std::unique_ptr<Task>;
 
+struct HermesCaptureState;
+
 class Taskbar : public waybar::AModule {
  public:
   Taskbar(const std::string &, const waybar::Bar &, const Json::Value &);
@@ -196,10 +214,33 @@ class Taskbar : public waybar::AModule {
   struct zwlr_foreign_toplevel_manager_v1 *manager_;
   struct wl_seat *seat_;
 
+// HERMES: protocolos de miniaturas
+  struct ext_foreign_toplevel_list_v1 *ext_toplevel_manager_ = nullptr;
+
+  struct ext_foreign_toplevel_image_capture_source_manager_v1 *capture_source_manager_ = nullptr;
+
+  struct ext_image_copy_capture_manager_v1 *capture_manager_ = nullptr;
+
+  struct wl_shm *shm_ = nullptr;
+
+std::unordered_map<struct ext_foreign_toplevel_handle_v1 *,
+                   std::unique_ptr<HermesCaptureState>> capture_states_;
+
+
  public:
   /* Callbacks for global registration */
   void register_manager(struct wl_registry *, uint32_t name, uint32_t version);
   void register_seat(struct wl_registry *, uint32_t name, uint32_t version);
+
+ void register_capture_globals(struct wl_registry *, uint32_t, const char *, uint32_t);
+
+  void handle_capture_toplevel(struct ext_foreign_toplevel_handle_v1 *);
+
+  void handle_capture_closed(struct ext_foreign_toplevel_handle_v1 *);
+  Glib::RefPtr<Gdk::Pixbuf> get_capture_preview(
+      const std::string &, const std::string &) const;
+  void refresh_capture_previews(const std::string &app_id);
+  bool capture_previews_ready(const std::string &app_id) const;
 
   /* Callbacks for the wlr protocol */
   void handle_toplevel_create(struct zwlr_foreign_toplevel_handle_v1 *);
