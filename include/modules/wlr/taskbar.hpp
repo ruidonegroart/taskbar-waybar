@@ -1,5 +1,8 @@
 #pragma once
 
+#include <sigc++/connection.h>
+#include <gtkmm/popover.h>
+
 #include <gdk/gdk.h>
 #include <glibmm/refptr.h>
 #include <gtkmm/box.h>
@@ -70,6 +73,17 @@ class Task {
   bool ignored_ = false;
   bool grouped_ = false;
 
+// HERMES DRAG HOVER
+  bool drag_hover_active_ = false;
+  bool drag_hover_triggered_ = false;
+
+  sigc::connection drag_hover_timeout_;
+  sigc::connection drag_group_hide_timeout_;
+
+  Gtk::Popover *drag_group_popover_ = nullptr;
+
+  std::vector<std::shared_ptr<sigc::connection>> drag_row_timeouts_;
+
   bool with_icon_ = false;
   bool with_name_ = false;
   std::string format_before_;
@@ -95,6 +109,21 @@ class Task {
   bool image_load_icon(Gtk::Image &image, const Glib::RefPtr<Gtk::IconTheme> &icon_theme,
                        Glib::RefPtr<Gio::DesktopAppInfo> app_info, int size);
   void hide_if_ignored();
+
+ // HERMES DRAG HOVER
+  bool handle_drag_motion(
+      const Glib::RefPtr<Gdk::DragContext>& context,
+      int x, int y, guint time
+  );
+
+  void handle_drag_leave(
+      const Glib::RefPtr<Gdk::DragContext>& context,
+      guint time
+  );
+
+  bool on_drag_hover_timeout();
+
+  void show_drag_group_selector();
 
  public:
   /* Getter functions */

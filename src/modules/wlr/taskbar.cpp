@@ -21,6 +21,9 @@
 #include "gdkmm/general.h"
 #include "glibmm/error.h"
 #include "glibmm/fileutils.h"
+
+#include <glibmm/main.h>
+
 #include "glibmm/refptr.h"
 #include "util/format.hpp"
 #include "util/gtk_icon.hpp"
@@ -272,6 +275,26 @@ static const struct zwlr_foreign_toplevel_handle_v1_listener toplevel_handle_imp
 static const std::vector<Gtk::TargetEntry> target_entries = {
     Gtk::TargetEntry("WAYBAR_TOPLEVEL", Gtk::TARGET_SAME_APP, 0)};
 
+static bool has_uri_list_target(
+    const Glib::RefPtr<Gdk::DragContext>& context)
+{
+    GList* targets =
+        gdk_drag_context_list_targets(context->gobj());
+
+    const GdkAtom uri_list =
+        gdk_atom_intern_static_string("text/uri-list");
+
+    for (GList* item = targets; item != nullptr; item = item->next)
+    {
+        if (static_cast<GdkAtom>(item->data) == uri_list)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 Task::Task(const waybar::Bar &bar, const Json::Value &config, Taskbar *tbar,
            struct zwlr_foreign_toplevel_handle_v1 *tl_handle, struct wl_seat *seat)
     : bar_{bar},
@@ -345,12 +368,25 @@ Task::Task(const waybar::Bar &bar, const Json::Value &config, Taskbar *tbar,
   button.drag_source_set(target_entries, Gdk::BUTTON1_MASK, Gdk::ACTION_MOVE);
   button.drag_dest_set(target_entries, Gtk::DEST_DEFAULT_ALL, Gdk::ACTION_MOVE);
 
+// HERMES: seguimiento de arrastre externo
+gtk_drag_dest_set_track_motion(GTK_WIDGET(button.gobj()), TRUE);
+
+button.signal_drag_motion().connect(
+    sigc::mem_fun(*this, &Task::handle_drag_motion), false);
+
+button.signal_drag_leave().connect(
+    sigc::mem_fun(*this, &Task::handle_drag_leave), false);
+
   button.signal_drag_data_get().connect(sigc::mem_fun(*this, &Task::handle_drag_data_get), false);
   button.signal_drag_data_received().connect(sigc::mem_fun(*this, &Task::handle_drag_data_received),
                                              false);
 }
 
 Task::~Task() {
+
+ if (drag_hover_timeout_.connected())
+      drag_hover_timeout_.disconnect();
+
   if (handle_) {
     zwlr_foreign_toplevel_handle_v1_destroy(handle_);
     handle_ = nullptr;
@@ -508,7 +544,7 @@ if (!grouped_) {
         "[HERMES] GROUPING task={} app_id='{}'",
         id_,
         app_id_);
-
+	
     tbar_->add_to_group(this);
     grouped_ = true;
 }
@@ -707,6 +743,93 @@ void Task::handle_drag_data_received(const Glib::RefPtr<Gdk::DragContext> &conte
   auto position = position_prop.get_value();
 
   box->reorder_child(*dragged_button, position);
+}
+
+// HERMES: detectar movimiento sobre una aplicación
+bool Task::handle_drag_motion(
+    const Glib::RefPtr<Gdk::DragContext>& context,
+    int x, int y, guint time)
+{
+    if (!has_uri_list_target(context))
+        return false;
+
+    if (!drag_hover_active_)
+    {
+        drag_hover_active_ = true;
+        drag_hover_triggered_ = false;
+
+        spdlog::info(
+            "[HERMES][DRAG] Archivo sobre taskbar"
+            " | task={} | app_id='{}'",
+            id_,
+            app_id_);
+
+        drag_hover_timeout_ =
+            Glib::signal_timeout().connect(
+                sigc::mem_fun(*this, &Task::on_drag_hover_timeout),
+                700);
+    }
+
+    return false;
+}
+
+
+// HERMES: el cursor abandona el botón
+void Task::handle_drag_leave(
+    const Glib::RefPtr<Gdk::DragContext>& context,
+    guint time)
+{
+    if (drag_hover_active_)
+    {
+        spdlog::info(
+            "[HERMES][DRAG] Cursor abandona task={}",
+            id_);
+    }
+
+    drag_hover_active_ = false;
+    drag_hover_triggered_ = false;
+
+    if (drag_hover_timeout_.connected())
+        drag_hover_timeout_.disconnect();
+}
+
+
+// HERMES: activar después de 700 ms
+bool Task::on_drag_hover_timeout()
+{
+    if (!drag_hover_active_ || drag_hover_triggered_)
+        return false;
+
+    drag_hover_triggered_ = true;
+
+    if (!button_visible_ || !button.get_parent())
+        return false;
+
+    const auto *tasks = tbar_->group(app_id_);
+
+    if (tasks != nullptr && tasks->size() > 1)
+    {
+        spdlog::info(
+            "[HERMES][DRAG] Grupo detectado"
+            " | app_id='{}' | ventanas={}",
+            app_id_,
+            tasks->size());
+
+        return false;
+    }
+
+    if (minimized())
+        minimize(false);
+
+    activate();
+
+    spdlog::info(
+        "[HERMES][DRAG] Ventana activada"
+        " | task={} | app_id='{}'",
+        id_,
+        app_id_);
+
+    return false;
 }
 
 bool Task::operator==(const Task &o) const { return o.id_ == id_; }
