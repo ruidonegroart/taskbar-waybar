@@ -1,0 +1,467 @@
+* {
+    /* `otf-font-awesome` is required to be installed for icons */
+    font-family: FontAwesome, Roboto, Helvetica, Arial, sans-serif;
+    font-size: 25px;
+}
+
+window#waybar {
+    background-color: rgba(43, 48, 59, 0.5);
+    border-bottom: 3px solid rgba(100, 114, 125, 0.5);
+    color: #ffffff;
+    transition-property: background-color;
+    transition-duration: .5s;
+}
+
+window#waybar.hidden {
+    opacity: 0.2;
+}
+
+/*
+window#waybar.empty {
+    background-color: transparent;
+}
+window#waybar.solo {
+    background-color: #FFFFFF;
+}
+*/
+
+window#waybar.termite {
+    background-color: #3F3F3F;
+}
+
+window#waybar.chromium {
+    background-color: #000000;
+    border: none;
+}
+
+button {
+    /* Use box-shadow instead of border so the text isn't offset */
+    box-shadow: inset 0 -3px transparent;
+    /* Avoid rounded borders under each button name */
+    border: none;
+    border-radius: 0;
+}
+
+/* https://github.com/Alexays/Waybar/wiki/FAQ#the-workspace-buttons-have-a-strange-hover-effect */
+button:hover {
+    background: inherit;
+    box-shadow: inset 0 -3px #ffffff;
+}
+
+/* you can set a style on hover for any module like this */
+#pulseaudio:hover {
+    background-color: transparent;
+}
+
+#workspaces button {
+    padding: 0 5px;
+    background-color: transparent;
+    color: #ffffff;
+}
+
+#workspaces button:hover {
+    background: rgba(0, 0, 0, 0.2);
+}
+
+#workspaces button.focused {
+    background-color: #64727D;
+    box-shadow: inset 0 -3px #ffffff;
+}
+
+#workspaces button.urgent {
+    background-color: #eb4d4b;
+}
+
+#mode {
+    background-color: #64727D;
+    box-shadow: inset 0 -3px #ffffff;
+}
+
+#clock,
+#battery,
+#cpu,
+#memory,
+#disk,
+#temperature,
+#backlight,
+#network,
+#pulseaudio,
+#wireplumber,
+#custom-media,
+#tray,
+#mode,
+#idle_inhibitor,
+#scratchpad,
+#power-profiles-daemon,
+#mpd {
+    padding: 0 10px;
+    color: #ffffff;
+}
+
+#window,
+#workspaces {
+    margin: 0 4px;
+}
+
+/* If workspaces is the leftmost module, omit left margin */
+.modules-left > widget:first-child > #workspaces {
+    margin-left: 0;
+}
+
+/* If workspaces is the rightmost module, omit right margin */
+.modules-right > widget:last-child > #workspaces {
+    margin-right: 0;
+}
+
+#clock {
+    background-color: transparent;
+}
+
+#battery {
+    background-color: transparent;
+    color: #000000;
+}
+
+#battery.charging, #battery.plugged {
+    color: #ffffff;
+    background-color: #26A65B;
+}
+
+@keyframes blink {
+    to {
+    background-color: transparent;
+        color: #000000;
+    }
+}
+
+/* Using steps() instead of linear as a timing function to limit cpu usage */
+#battery.critical:not(.charging) {
+    background-color: #f53c3c;
+    color: #ffffff;
+    animation-name: blink;
+    animation-duration: 0.5s;
+    animation-timing-function: steps(12);
+    animation-iteration-count: infinite;
+    animation-direction: alternate;
+}
+
+#power-profiles-daemon {
+    padding-right: 15px;
+}
+
+#power-profiles-daemon.performance {
+    background-color: #f53c3c;
+    color: #ffffff;
+}
+
+#power-profiles-daemon.balanced {
+    background-color: #2980b9;
+    color: #ffffff;
+}
+
+#power-profiles-daemon.power-saver {
+    background-color: #2ecc71;
+    color: #000000;
+}
+
+label:focus {
+    background-color: transparent;
+}
+
+#cpu {
+    background-color: transparent;
+    color: #ffffff;
+}
+
+#memory {
+    background-color: transparent;
+}
+
+#disk {
+    background-color: transparent;
+}
+
+#backlight {
+    background-color: transparent;
+}
+
+#network {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#network.disconnected {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#pulseaudio {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#pulseaudio.muted {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#wireplumber {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#wireplumber.muted {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#custom-media {
+    background-color: transparent;
+    color: #2a5c45;
+    min-width: 100px;
+}
+
+#custom-media.custom-spotify {
+    background-color: transparent;
+}
+
+#custom-media.custom-vlc {
+    background-color: transparent;
+}
+
+#temperature {
+    background-color: transparent;
+}
+
+#temperature.critical {
+    background-color: transparent;
+}
+
+#tray {
+    background-color: transparent;
+}
+
+#tray > .passive {
+    -gtk-icon-effect: dim;
+}
+
+#tray > .needs-attention {
+    -gtk-icon-effect: highlight;
+    background-color: transparent;
+}
+
+#idle_inhibitor {
+    background-color: transparent;
+}
+
+#idle_inhibitor.activated {
+    background-color: transparent;
+    color: #2d3436;
+}
+
+#mpd {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#mpd.disconnected {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#mpd.stopped {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#mpd.paused {
+    background-color: transparent;
+    color: #ffffff;
+
+}
+
+#language {
+    background: #00b093;
+    color: #740864;
+    padding: 0 5px;
+    margin: 0 5px;
+    min-width: 16px;
+}
+
+#keyboard-state {
+    background: #97e1ad;
+    color: #000000;
+    padding: 0 0px;
+    margin: 0 5px;
+    min-width: 16px;
+}
+
+#keyboard-state > label {
+    padding: 0 5px;
+}
+
+#keyboard-state > label.locked {
+    background: rgba(0, 0, 0, 0.2);
+}
+
+#scratchpad {
+    background: rgba(0, 0, 0, 0.2);
+}
+
+#scratchpad.empty {
+	background-color: transparent;
+}
+
+#privacy {
+    padding: 0;
+}
+
+#privacy-item {
+    padding: 0 5px;
+    color: white;
+}
+
+#privacy-item.screenshare {
+    background-color: #cf5700;
+}
+
+#privacy-item.audio-in {
+    background-color: #1ca000;
+}
+
+#privacy-item.audio-out {
+    background-color: #0069d4;
+}
+/* Reproductor multimedia centrado y blanco */
+#custom-media {
+    color: #ffffff;
+    font-weight: bold;
+    padding: 0 9px;
+}
+
+/* Título de la ventana */
+#window {
+    color: #ffffff;
+    font-weight: 500;
+}
+
+/* ==========================================
+   HERMES — IDENTIDAD VISUAL
+   Industrial / Editorial
+   ========================================== */
+
+* {
+    font-family: "Roboto", "FontAwesome", sans-serif;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+window#waybar {
+    background-color: rgba(25, 27, 31, 0.96);
+    color: #e8e2d9;
+    border: none;
+    border-bottom: 2px solid #c28a65;
+}
+
+/* Menú y overview */
+
+#custom-menu,
+#custom-overview,
+#custom-media,
+#custom-power {
+    background-color: rgba(255, 255, 255, 0.055);
+    border-radius: 7px;
+    margin: 7px 3px;
+    padding: 0 12px;
+}
+
+#custom-menu {
+    color: #c28a65;
+    font-size: 17px;
+}
+
+#custom-overview {
+    color: #e8e2d9;
+}
+
+/* Hermes taskbar */
+
+#taskbar {
+    margin: 0 5px;
+}
+
+#taskbar button {
+    background-color: transparent;
+    border: none;
+    border-radius: 7px;
+    box-shadow: none;
+    margin: 6px 2px;
+    padding: 0 7px;
+}
+
+#taskbar button:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    box-shadow: inset 0 -2px #c28a65;
+}
+
+/* Reproductor */
+
+#custom-media {
+    color: #e8c6a9;
+    font-weight: 600;
+}
+
+/* Información del sistema */
+
+#pulseaudio,
+#network,
+#cpu,
+#memory,
+#temperature,
+#clock,
+#tray {
+    background-color: transparent;
+    color: #e8e2d9;
+    padding: 0 8px;
+    margin: 6px 1px;
+    border-radius: 6px;
+}
+
+/* Reloj */
+
+#clock {
+    color: #e8c6a9;
+    font-weight: 700;
+}
+
+/* Energía */
+
+#custom-power {
+    color: #c28a65;
+}
+
+#custom-power:hover,
+#custom-menu:hover,
+#custom-overview:hover,
+#custom-media:hover {
+    background-color: rgba(194, 138, 101, 0.16);
+}
+
+/* HERMES — BOTÓN DE MENÚ */
+#custom-menu {
+    margin-left: 18px;
+    margin-right: 6px;
+    padding: 0 14px;
+    min-width: 42px;
+    min-height: 30px;
+    font-size: 23px;
+}
