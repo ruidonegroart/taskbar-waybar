@@ -159,7 +159,7 @@
         "format" : "🚪 ",
 		"tooltip": false,
 		"on-click":"wlogout"
-
+		
     },
 "custom/menu":{
     "format":"🐱",

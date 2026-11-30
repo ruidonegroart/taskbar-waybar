@@ -1,0 +1,107 @@
+{
+  "layer": "top",
+  "position": "bottom",
+  "mode": "dock",
+  "gtk-layer-shell": true, 
+  "exclusive": false,
+  "height": 40,
+
+"modules-center": [
+  "custom/firefox",
+  "custom/terminal",
+  "custom/files",
+  "custom/krita",
+  "custom/gimp",
+  "custom/inkscape",
+  "custom/scribus",
+  "custom/darktable",
+  "custom/lmms",
+  "custom/hydrogen",
+  "custom/audacity",
+  "custom/kdenlive",
+  "custom/vlc",
+  "custom/writer",
+  "custom/calc",
+  "custom/impress"
+],
+
+  "custom/firefox": {
+    "format": "🌐",
+    "on-click": "firefox-esr"
+  },
+
+  "custom/terminal": {
+    "format": ">_",
+    "on-click": "xfce4-terminal"
+  },
+
+  "custom/files": {
+    "format": "📁",
+    "on-click": "thunar"
+  },
+
+  "custom/krita": {
+    "format": "🖌️",
+    "on-click": "krita"
+  },
+
+"custom/gimp": {
+  "format": "✏️",
+  "on-click": "gimp"
+},
+
+"custom/inkscape": {
+  "format": "✒️",
+  "on-click": "inkscape"
+},
+
+"custom/scribus": {
+  "format": "📖",
+  "on-click": "scribus"
+},
+
+"custom/darktable": {
+  "format": "📷",
+  "on-click": "darktable"
+},
+
+"custom/lmms": {
+  "format": "🎹",
+  "on-click": "lmms"
+},
+
+"custom/hydrogen": {
+  "format": "🥁",
+  "on-click": "hydrogen"
+},
+
+"custom/audacity": {
+  "format": "🎙️",
+  "on-click": "audacity"
+},
+
+"custom/kdenlive": {
+  "format": "🎬",
+  "on-click": "kdenlive"
+},
+
+"custom/vlc": {
+  "format": "📺",
+  "on-click": "vlc"
+},
+
+"custom/writer": {
+  "format": "📝",
+  "on-click": "libreoffice --writer"
+},
+
+"custom/calc": {
+  "format": "📊",
+  "on-click": "libreoffice --calc"
+},
+
+"custom/impress": {
+  "format": "📜",
+  "on-click": "libreoffice --impress"
+}
+}

@@ -1,0 +1,35 @@
+window#waybar {
+    background: rgba(30,30,30,0.80);
+    border-radius: 16px;
+    margin: 8px;
+    border: 1px solid rgba(255,255,255,0.15);
+}
+
+#custom-firefox,
+#custom-terminal,
+#custom-files,
+#custom-krita,
+#custom-gimp,
+#custom-inkscape,
+#custom-scribus,
+#custom-darktable,
+#custom-lmms,
+#custom-hydrogen,
+#custom-audacity,
+#custom-kdenlive,
+#custom-vlc,
+#custom-writer,
+#custom-calc,
+#custom-impress {
+    font-size: 20px;
+    padding: 0 6px;
+    margin: 2px;
+}
+
+#custom-firefox:hover,
+#custom-terminal:hover,
+#custom-files:hover,
+#custom-krita:hover {
+    background: rgba(255,255,255,0.15);
+    border-radius: 10px;
+}
