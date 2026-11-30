@@ -42,7 +42,6 @@ struct HermesCaptureState
 {
     Taskbar *owner = nullptr;
 
-    ext_foreign_toplevel_handle_v1 *handle = nullptr;
     ext_image_capture_source_v1 *source = nullptr;
 
     ext_image_copy_capture_session_v1 *session = nullptr;
@@ -61,7 +60,6 @@ struct HermesCaptureState
 
     bool have_size = false;
     bool have_format = false;
-    bool constraints_done = false;
     bool captured = false;
 
     std::string app_id;
@@ -295,8 +293,6 @@ static void hermes_capture_session_done(
     if (!state || state->session != session)
         return;
 
-    state->constraints_done = true;
-
     if (!state->have_size || state->width == 0 || state->height == 0)
     {
         spdlog::warn("[HERMES][CAPTURE] La sesión no entregó dimensiones válidas");
@@ -478,14 +474,26 @@ static void hermes_capture_frame_ready(
                 Gdk::InterpType::INTERP_BILINEAR);
 
             state->pixbuf = preview ? preview : pixbuf;
-            state->captured = true;
 
             spdlog::info("[HERMES][CAPTURE] Imagen recibida correctamente");
         }
     }
 
-    state->frame = nullptr;
-    ext_image_copy_capture_frame_v1_destroy(frame);
+    if (state)
+    {
+        if (!state->pixbuf)
+        {
+            spdlog::warn(
+                "[HERMES][CAPTURE] El fotograma llegó, pero no pudo convertirse en una imagen");
+        }
+
+        // La respuesta del protocolo terminó, incluso si no se pudo crear el Pixbuf.
+        state->captured = true;
+        state->frame = nullptr;
+    }
+
+    if (frame)
+        ext_image_copy_capture_frame_v1_destroy(frame);
 }
 
 // HERMES: gestionar errores de captura.
@@ -990,7 +998,9 @@ spdlog::info(
     app_id_ = replaced_id;
   }
 
-if (grouped_) {
+const bool was_grouped = grouped_;
+if (was_grouped) {
+    // Remove using the Task pointer: app_id_ may already have changed.
     tbar_->remove_from_group(this);
     grouped_ = false;
 }
@@ -1001,6 +1011,12 @@ spdlog::info(
     id_,
     app_id_,
     grouped_);
+
+  // Reinsert the task under its new app_id before any early return below.
+  if (was_grouped) {
+    tbar_->add_to_group(this);
+    grouped_ = true;
+  }
 
 if (!with_icon_ && !with_name_) {
     return;
@@ -1301,7 +1317,8 @@ void Task::show_preview()
     else
         windows.push_back(this);
 
-    // Reunir primero las capturas disponibles para dimensionar todas las tarjetas juntas.
+    // Resolver cada tarea por su posición entre ventanas equivalentes.
+    // Esto evita depender del orden indefinido de capture_states_ (unordered_map).
     std::vector<std::pair<Task *, Glib::RefPtr<Gdk::Pixbuf>>> previews;
 
     for (Task *window : windows)
@@ -1309,8 +1326,7 @@ void Task::show_preview()
         if (!window)
             continue;
 
-        auto pixbuf = tbar_->get_capture_preview(
-            window->app_id(), window->title());
+        auto pixbuf = tbar_->get_capture_preview(window);
 
         if (pixbuf)
             previews.emplace_back(window, pixbuf);
@@ -1969,6 +1985,7 @@ Taskbar::~Taskbar() {
     ext_foreign_toplevel_handle_v1_destroy(entry.first);
   }
   capture_states_.clear();
+  capture_order_.clear();
 
   if (ext_toplevel_manager_) {
     ext_foreign_toplevel_list_v1_destroy(ext_toplevel_manager_);
@@ -2154,11 +2171,11 @@ void Taskbar::handle_capture_toplevel(
 
     auto capture = std::make_unique<HermesCaptureState>();
     capture->owner = this;
-    capture->handle = handle;
     capture->shm = shm_;
 
     auto *state = capture.get();
     capture_states_.emplace(handle, std::move(capture));
+    capture_order_.push_back(handle);
 
     ext_foreign_toplevel_handle_v1_add_listener(
         handle, &capture_handle_listener, state);
@@ -2192,36 +2209,73 @@ void Taskbar::handle_capture_closed(
         return;
 
     capture_states_.erase(handle);
+    capture_order_.erase(
+        std::remove(capture_order_.begin(), capture_order_.end(), handle),
+        capture_order_.end());
     ext_foreign_toplevel_handle_v1_destroy(handle);
 
     spdlog::debug("[HERMES][CAPTURE] Toplevel cerrado y recursos liberados");
 }
 
-Glib::RefPtr<Gdk::Pixbuf> Taskbar::get_capture_preview(
-    const std::string &app_id,
-    const std::string &title) const
+Glib::RefPtr<Gdk::Pixbuf> Taskbar::get_capture_preview(Task *task) const
 {
-    const HermesCaptureState *title_match = nullptr;
+    if (!task)
+        return {};
 
-    for (const auto &entry : capture_states_)
+    // Wayfire creates both foreign-toplevel handles from the same view_mapped
+    // events. Pair duplicate app_id/title entries by occurrence in the task
+    // list and the ext-toplevel arrival order, never by hash-map iteration.
+    std::size_t exact_occurrence = 0;
+    for (const auto &candidate : tasks_)
     {
-        const auto *state = entry.second.get();
-
-        if (!state || !state->captured || !state->pixbuf)
-            continue;
-
-        if (state->title == title)
-        {
-            if (state->app_id == app_id)
-                return state->pixbuf;
-
-            if (!title_match)
-                title_match = state;
-        }
+        if (candidate.get() == task)
+            break;
+        if (candidate && candidate->app_id() == task->app_id() &&
+            candidate->title() == task->title())
+            ++exact_occurrence;
     }
 
-    if (title_match)
-        return title_match->pixbuf;
+    const auto same_title_tasks = std::count_if(
+        tasks_.begin(), tasks_.end(),
+        [task](const TaskPtr &candidate)
+        {
+            return candidate && candidate->title() == task->title();
+        });
+
+    std::vector<const HermesCaptureState *> exact_matches;
+    std::vector<const HermesCaptureState *> title_matches;
+
+    for (auto *handle : capture_order_)
+    {
+        const auto it = capture_states_.find(handle);
+        if (it == capture_states_.end())
+            continue;
+
+        const auto *state = it->second.get();
+        if (!state || state->title != task->title())
+            continue;
+
+        title_matches.push_back(state);
+
+        // Apply the same app_id replacement configured for Task objects.
+        std::string capture_app_id = state->app_id;
+        const auto replacement = app_ids_replace_map_.find(capture_app_id);
+        if (replacement != app_ids_replace_map_.end())
+            capture_app_id = replacement->second;
+
+        if (capture_app_id == task->app_id())
+            exact_matches.push_back(state);
+    }
+
+    // Keep failed captures in the ordered list as placeholders, so one failed
+    // frame cannot shift the next terminal's thumbnail onto the wrong task.
+    if (exact_occurrence < exact_matches.size())
+        return exact_matches[exact_occurrence]->pixbuf;
+
+    // Title-only matching is allowed only for a single unambiguous window.
+    // Duplicate titles without a matching app_id must not be guessed.
+    if (same_title_tasks == 1 && title_matches.size() == 1)
+        return title_matches.front()->pixbuf;
 
     return {};
 }
@@ -2290,7 +2344,6 @@ void Taskbar::refresh_capture_previews(const std::string &app_id)
         state->format = 0;
         state->have_size = false;
         state->have_format = false;
-        state->constraints_done = false;
         state->captured = false;
         state->pixbuf = {};
         state->shm_formats.clear();
@@ -2423,7 +2476,12 @@ bool Taskbar::has_visible_app(const std::string &app_id,
 
 void Taskbar::add_to_group(Task *task)
 {
-    groups_[task->app_id()].push_back(task);
+    if (!task)
+        return;
+
+    auto &group = groups_[task->app_id()];
+    if (std::find(group.begin(), group.end(), task) == group.end())
+        group.push_back(task);
 
     spdlog::info(
         "[HERMES][ADD_TO_GROUP] refrescando '{}'",
@@ -2433,35 +2491,41 @@ void Taskbar::add_to_group(Task *task)
 }
 
 void Taskbar::remove_from_group(Task *task)
-
 {
+    if (!task)
+        return;
 
-spdlog::info(
-    "[HERMES][REMOVE_GROUP] app_id='{}'",
-    task->app_id());
+    // Search by pointer instead of task->app_id(): the app_id can be updated
+    // before the old group membership is removed.
+    std::vector<std::string> groups_to_refresh;
 
+    for (auto it = groups_.begin(); it != groups_.end();)
+    {
+        auto &group = it->second;
+        const auto old_size = group.size();
 
-  auto it = groups_.find(task->app_id());
+        group.erase(std::remove(group.begin(), group.end(), task), group.end());
 
-  if (it == groups_.end())
-    return;
+        if (group.size() == old_size)
+        {
+            ++it;
+            continue;
+        }
 
-  auto &group = it->second;
+        const std::string app_id = it->first;
+        if (group.empty())
+        {
+            it = groups_.erase(it);
+        }
+        else
+        {
+            groups_to_refresh.push_back(app_id);
+            ++it;
+        }
+    }
 
-spdlog::info(
-    "[HERMES][GROUP] antes de borrar app_id='{}' ventanas={}",
-    task->app_id(),
-    group.size());
-
-group.erase(std::remove(group.begin(), group.end(), task),
-            group.end());
-
-if (group.empty()) {
-    groups_.erase(it);
-} else {
-    refresh_group(task->app_id());
-}
-
+    for (const auto &app_id : groups_to_refresh)
+        refresh_group(app_id);
 }
 
 void Taskbar::refresh_group(const std::string &app_id)

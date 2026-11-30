@@ -90,12 +90,6 @@ class Task {
   bool drag_hover_triggered_ = false;
 
   sigc::connection drag_hover_timeout_;
-  sigc::connection drag_group_hide_timeout_;
-
-  Gtk::Popover *drag_group_popover_ = nullptr;
-
-  std::vector<std::shared_ptr<sigc::connection>> drag_row_timeouts_;
-
   bool with_icon_ = false;
   bool with_name_ = false;
   std::string format_before_;
@@ -136,8 +130,6 @@ class Task {
   );
 
   bool on_drag_hover_timeout();
-
-  void show_drag_group_selector();
 
  public:
   /* Getter functions */
@@ -226,6 +218,9 @@ class Taskbar : public waybar::AModule {
 std::unordered_map<struct ext_foreign_toplevel_handle_v1 *,
                    std::unique_ptr<HermesCaptureState>> capture_states_;
 
+  // Preserve compositor event order; unordered_map iteration is not stable.
+  std::vector<struct ext_foreign_toplevel_handle_v1 *> capture_order_;
+
 
  public:
   /* Callbacks for global registration */
@@ -237,8 +232,7 @@ std::unordered_map<struct ext_foreign_toplevel_handle_v1 *,
   void handle_capture_toplevel(struct ext_foreign_toplevel_handle_v1 *);
 
   void handle_capture_closed(struct ext_foreign_toplevel_handle_v1 *);
-  Glib::RefPtr<Gdk::Pixbuf> get_capture_preview(
-      const std::string &, const std::string &) const;
+  Glib::RefPtr<Gdk::Pixbuf> get_capture_preview(Task *) const;
   void refresh_capture_previews(const std::string &app_id);
   bool capture_previews_ready(const std::string &app_id) const;
 
